@@ -1,6 +1,8 @@
 build/
-.DS_Store
-docs/*.mp4
-windows/bin/
-windows/obj/
-windows/out/
+__pycache__/
+debian/.debhelper/
+debian/cat-cursor/
+debian/files
+debian/*.substvars
+debian/debhelper-build-stamp
+debian/*.debhelper.log

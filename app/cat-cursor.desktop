@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cat Cursor
+GenericName=Animated mouse pointer
+GenericName[ru]=Живой курсор мыши
+Comment=A little cat that runs after your mouse
+Comment[ru]=Маленький кот бегает за вашей мышью
+Exec=cat-cursor
+Icon=cat-cursor
+Categories=Utility;Amusement;
+Keywords=cat;mouse;pointer;cursor;pet;кот;курсор;мышь;
+StartupWMClass=cat-cursor

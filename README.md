@@ -1,92 +1,74 @@
-# Cat Cursor
+# Cat Cursor for Linux
 
 Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fox. Or a bunny.
 
 ![Characters running and talking](docs/demo.gif)
 
-**[Download for Mac](https://github.com/brocketdesign/cat-cursor/releases/latest/download/Cat-Cursor.zip)** · macOS 14 or later, Apple Silicon and Intel
+This is a Linux-only fork of [Cat Cursor](https://github.com/brocketdesign/cat-cursor) by brocketdesign. The characters, their moves, the shader, the sounds and most translations come from there. For a Mac or Windows PC, use the original.
 
-**[Download for Windows](https://github.com/brocketdesign/cat-cursor/releases/latest/download/Cat-Cursor-Windows.zip)** · Windows 10 or 11, new and a little less tested
+*По-русски: курсор мыши превращается в кота, который бегает за мышью. Это форк только для Linux (X11). Программа говорит по-русски, если система на русском.*
 
-[Watch the video](https://github.com/brocketdesign/cat-cursor/releases/latest/download/cat-cursor-square.mp4)
+## Install
 
-## Install on a Mac
+Build the package (see below), then:
 
-1. Download and open the zip, then drag **Cat Cursor** to your Applications folder.
-2. Open it. macOS blocks it the first time, because the app isn't registered with Apple (that needs a paid developer account).
-3. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+```sh
+sudo apt install ./build/cat-cursor_*.deb
+```
 
-## Install on Windows
+Start **Cat Cursor** from the menu, or run `cat-cursor`. Its icon sits in the tray. `cat-cursor --background` starts it without the window, and Ctrl-Alt-Shift-C turns the cat on or off.
 
-1. Download the zip, right-click it and choose **Extract All**.
-2. Open **Cat Cursor.exe**. Windows shows a blue warning, because the app isn't signed (that needs a paid certificate). Click **More info > Run anyway**.
+## What it needs
 
-There is nothing else to install. The cat's icon sits next to the clock, and Control-Alt-Shift-C turns it on or off. To remove the app, quit it from that icon and delete the file.
+- **An X11 session.** Wayland doesn't let a program follow the mouse everywhere or hide its arrow. For Hyprland there is [somebody else's port](https://github.com/brocketdesign/cat-cursor/pull/10).
+- **OpenGL 3.3.** Without a graphics card it works through Mesa, more slowly.
+- A compositor is optional. With one, the cat has soft edges, a shadow and adjustable opacity. Without one (plain awesome, i3, openbox) its window is cut to the cat's outline.
 
-## Turning it off
-
-The app asks for no permissions and never goes online. On a Mac, to turn the cat off, press Control-Option-Command-C or use its menu bar icon. Quitting brings your normal arrow back.
+The app never goes online. It listens for mouse buttons and scrolling everywhere, and notices *that* a key was pressed (to step aside while you type), never which one. If it crashes, X11 brings your arrow back by itself.
 
 ## What it does
 
 ![Every reaction](docs/reactions.png)
 
-Clicks, scrolling, purring and dizzy falls have soft sound effects, and each animal has its own voice. Turn them on or off in the app's icon menu, or set the volume in the **Cursor** tab.
-
-It also has a ball of yarn you can throw around the screen (in the same menu).
-
-## Toys
+It taps where you click, pulls when you drag, rolls when you scroll, talks when the volume changes, purrs on a gentle shake and falls over on a hard one. Only the plain arrow is hidden: the text, hand and resize pointers stay.
 
 ![Batting yarn, stalking a wind-up mouse, swatting a feather, hugging a plush fish](docs/toys.png)
 
-Leave the mouse alone for a few seconds and your cat starts to play. Pick its toy in the **Cursor** tab: a ball of yarn, a wind-up mouse, a feather, a plush fish, a surprise, or nothing.
-
-## 12 characters
+Left alone, it plays with a toy of your choice and then falls asleep.
 
 ![The built-in characters](docs/characters.png)
 
-## 6 superheroes (Mac only for now)
+Change the colours, pattern, eyes, ears, tail and accessories, use any emoji or your own picture, or press **Surprise me**.
 
-![Voltpaw, Emberfox, Frostbun, Bouldor, Duskclaw and Novahound](docs/heroes.png)
+![The settings](docs/settings.png)
 
-Move fast or click to see their powers: lightning, fire, ice, earthquakes, shadow smoke and stars. They're at the end of the **Styles** row. You can also give a cape, a hero suit or a power to your own characters.
+Not here yet: the six superheroes from the Mac version.
 
-[Watch them in action](https://www.youtube.com/shorts/15-0VEQwVsY)
+## Build it
 
-## Your language
-
-![The language picker, where every language has its own meow](docs/languages.png)
-
-English, 简体中文, Français, 日本語 and Español. The app follows your computer, and the speech bubble at the top of its window changes it.
-
-Yours isn't there? Click the speech bubble, then **Create a language…**. You get a small text file to translate, and **Add a language…** puts it in the app right away. To share it with everyone, see [how to translate](Languages/README.md).
-
-## Make your own
-
-Change the colours, pattern, eyes, ears, tail and accessories, use any emoji or your own picture, or press **Surprise me**. The app's icons change to match.
-
-The settings come in two designs, red yarn and golden cat parts. Switch between them at the top of the window.
-
-![The settings in both designs](docs/make-your-own.png)
-
-## Build it yourself
-
-`./build.sh` builds the app, zips it and installs it in `~/Applications`. It needs Xcode's command line tools and nothing else.
+```sh
+sudo apt install build-essential debhelper pkgconf libcairo2-dev libegl-dev libgl-dev libopengl-dev \
+  libx11-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev \
+  python3-gi python3-gi-cairo gir1.2-gtk-3.0
+make deb        # the package, in build/
+make run        # or start it from this folder
+make test       # checks that need no screen
+```
 
 | File | What's in it |
 |---|---|
-| `Pose.swift` | The moves |
-| `Rig.swift` | The bones |
-| `Renderer.swift` | The GPU drawing |
-| `Follower.swift` | Reactions to the mouse |
-| `Style.swift` | The built-in characters |
-| `Powers.swift` | The superheroes' powers |
-| `Toys.swift` | The toys, and how they are played with |
-| `Play.swift` | The two designs of the settings, and the Mac menu |
-| `Lang.swift` | Languages, with one file each in `Languages/` |
+| `app/cat-cursor` | Settings window, tray icon, saved settings (Python, GTK 3) |
+| `src/main.cpp` | The engine: the loop that moves the cat, and its messages with the app |
+| `src/x11.cpp` | Windows, mouse, pointer and desktop |
+| `src/animation.h` | The moves and the toys |
+| `src/rig.h`, `src/render.cpp`, `src/cat.frag.inc` | The bones and the GPU drawing |
+| `src/follower.h` | Reactions to the mouse |
+| `src/draw.cpp` | Speech bubble, hearts, toys, emoji characters |
+| `Languages/` | One file per language, see [how to translate](Languages/README.md) |
+| `tools/sound.py` | Makes every sound |
 
-The Windows version is in `windows/` (C#, no extra packages). `dotnet build windows` makes it on a Windows PC, and GitHub builds and tests every change.
+Settings and your own characters are in `~/.config/cat-cursor`. `styles.json` uses the Mac version's field names.
 
-On a Mac, your own styles are saved in `~/Library/Application Support/Cat Cursor/styles.json`. `CATCURSOR_DIR=$(mktemp -d) "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest` runs the checks without moving your pointer. `promo/` draws the video and pictures, and `promo/sound.py` makes every sound and the music.
+## License
 
-Inspired by the "Cat cursor" concept by [bitan paul (@bitan_builds)](https://x.com/bitan_builds/status/2136065279038029899). All code and drawings here were made from scratch.
+The original project was published [without a license](https://github.com/brocketdesign/cat-cursor/issues/9), so its author keeps all rights to that part.

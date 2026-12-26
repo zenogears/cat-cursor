@@ -1,0 +1,6 @@
+cat-cursor (1.4+linux1) unstable; urgency=medium
+
+  * First version for Linux, based on Cat Cursor 1.4 for Mac and Windows.
+  * New: Russian translation, and a switch to hide in full-screen programs.
+
+ -- zenogears <zenogears@users.noreply.github.com>  Sat, 26 Dec 2026 22:00:00 +0000

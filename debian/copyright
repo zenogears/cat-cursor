@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Cat Cursor
+Source: https://github.com/brocketdesign/cat-cursor
+
+Files: *
+Copyright: 2026 brocketdesign and contributors
+           2026 zenogears (Linux version)
+License: none-stated
+ The original project was published without a license. This is a fork of it.
+ See https://github.com/brocketdesign/cat-cursor/issues/9

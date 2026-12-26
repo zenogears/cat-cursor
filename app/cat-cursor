@@ -1,0 +1,519 @@
+#!/usr/bin/python3
+"""Cat Cursor for Linux: the settings window, the tray icon and the saved settings. The cat itself is drawn by cat-engine."""
+import colorsys, json, locale, os, pathlib, random, re, shutil, struct, subprocess, sys, tempfile, time, uuid
+
+import cairo, gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0"); gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, PangoCairo
+Indicator = None
+for name in ("AyatanaAppIndicator3", "AppIndicator3"):
+    try: gi.require_version(name, "0.1"); Indicator = getattr(__import__("gi.repository", fromlist=[name]), name); break
+    except (ValueError, ImportError, AttributeError): pass
+
+HERE = pathlib.Path(__file__).resolve().parent
+SOURCE = (HERE.parent / "src/main.cpp").exists()           # started from a checkout, not from the package
+DATA = HERE.parent if SOURCE else HERE.parent / "share/cat-cursor"
+ENGINE = HERE.parent / ("build/cat-engine" if SOURCE else "lib/cat-cursor/cat-engine")
+CONFIG = pathlib.Path(os.environ.get("CATCURSOR_DIR") or pathlib.Path(GLib.get_user_config_dir()) / "cat-cursor")
+CACHE = CONFIG / "cache" if os.environ.get("CATCURSOR_DIR") else pathlib.Path(GLib.get_user_cache_dir()) / "cat-cursor"
+AUTOSTART = pathlib.Path(GLib.get_user_config_dir()) / "autostart/cat-cursor.desktop"
+APP_ID = "io.github.zenogears.CatCursor"
+ACCENT, INK = "#C23A54", "#1D1D1F"
+
+# ---- languages
+
+def read_language(path):
+    d = json.loads(pathlib.Path(path).read_text(encoding="utf-8-sig")); texts = d.get("texts")
+    if not isinstance(texts, dict) or not str(d.get("language") or "").strip(): raise KeyError("language.badEmpty")
+    en = Lang.all["en"]["texts"] if "en" in Lang.all else texts; slots = lambda s: set(re.findall(r"\{[a-z]+\}", s))
+    good = {k: v for k, v in texts.items() if k in en and isinstance(v, str) and v.strip() and slots(v) == slots(en[k])}
+    if not good: raise KeyError("language.badEmpty")
+    return {"name": str(d["language"]).strip(), "code": str(d.get("code") or pathlib.Path(path).stem), "texts": good}
+
+class Lang:
+    all, now = {}, "en"
+    @classmethod
+    def load(cls):
+        cls.all = {}
+        for own, folder in ((False, DATA / "Languages"), (True, CONFIG / "Languages")):
+            for p in sorted(folder.glob("*.json"), key=lambda p: (p.stem != "en", p.stem)):
+                try: l = read_language(p); l["file"] = p if own else None; cls.all[p.stem] = l
+                except (OSError, ValueError, KeyError): pass
+    @classmethod
+    def use(cls, wanted):
+        want = wanted if wanted in cls.all else (os.environ.get("LANGUAGE", "").split(":")[0] or locale.getlocale(locale.LC_MESSAGES)[0] or "en")
+        short = want.replace("_", "-").split(".")[0]
+        cls.now = next((i for i in cls.all if i.lower() == short.lower()), None) or next((i for i in cls.all if i.split("-")[0] == short.split("-")[0]), "en")
+
+def L(key, **fill):
+    s = Lang.all[Lang.now]["texts"].get(key) or Lang.all["en"]["texts"].get(key, key)
+    for k, v in fill.items(): s = s.replace("{" + k + "}", str(v))
+    return s
+
+# ---- characters. The fields are the ones in the Mac app's styles.json, so styles can be shared.
+
+ANIMALS = ["cat", "fox", "bunny", "bear", "dog", "picture"]
+PATTERNS = ["solid", "tabby", "tuxedo", "patches", "points", "spots"]
+WEARS = ["none", "collar", "bow", "santa"]
+TOYS = ["none", "any", "yarn", "mouse", "feather", "fish"]
+MOVES = ["idle", "walk", "run", "sit", "loading", "sleep", "wake", "leftPaw", "rightPaw", "bothPaws", "drag", "fall", "purr", "stretch", "meow", "roll", "play"]
+CALLS = {"cat": "MEOW!", "fox": "YIP!", "bunny": "SQUEAK!", "bear": "ROAR!", "dog": "WOOF!", "picture": "HEY!"}
+WORDS = {"MEOW!": "meow", "YIP!": "yip", "SQUEAK!": "squeak", "ROAR!": "roar", "WOOF!": "woof", "HEY!": "hey", "RIBBIT!": "ribbit"}
+BASE = dict(id="", name="Midnight", animal="cat", pattern=0, fur="050505", fur2="2A2A2A", eye="E5B437", pupil="050505", pupilSize=0.68, eyeSize=1.0, outline="FAFAF7", outlineWidth=1.0, inner="161616", nose=False,
+            accent="E5B437", accessory="none", accessoryColor="D8392F", chub=1.0, head=1.0, ears=1.0, tail=1.0, fluff=1.0, word="MEOW!", emoji="\U0001F438", imageFile=None)
+def style(**k): return {**BASE, **k}
+BUILTINS = [
+    style(id="midnight"),
+    style(id="marmalade", name="Marmalade", pattern=1, fur="F08C2E", fur2="B9531A", eye="FFFFFF", pupil="1A1210", pupilSize=0.84, inner="F6B07A"),
+    style(id="tuxedo", name="Tuxedo", pattern=2, fur="17181C", fur2="FBFAF6", eye="8CCB5E", pupil="0B0B0B", pupilSize=0.7, outline="D9DCE3", inner="E9A7A7", nose=True, accessory="bow"),
+    style(id="calico", name="Calico", pattern=3, fur="FBF5EA", fur2="E58A3A", eye="5B9E6B", pupil="171310", pupilSize=0.74, outline="C9BBA6", inner="F2B6AC", nose=True),
+    style(id="siamese", name="Siamese", pattern=4, fur="EFE2CC", fur2="4A382F", eye="6FB6E8", pupil="14202B", pupilSize=0.62, inner="6B5145"),
+    style(id="smoke", name="Smoke", pattern=1, fur="8E97A3", fur2="59626F", eye="F2D24B", pupil="15181C", pupilSize=0.66, inner="C8A3A6", nose=True, accessory="collar", chub=1.1),
+    style(id="fox", name="Fox", animal="fox", pattern=2, fur="E2642B", fur2="FFF6EA", eye="2A1712", pupil="1A0E0A", pupilSize=0.9, eyeSize=0.85, inner="3A2019", nose=True, ears=1.05, tail=1.05, fluff=2.6, word="YIP!"),
+    style(id="bunny", name="Bunny", animal="bunny", fur="FFF9F3", fur2="F3DCD3", eye="3A2B2B", pupil="241919", pupilSize=0.9, outline="D9C6BF", inner="F6B8BE", nose=True, accent="F08CA0", word="SQUEAK!"),
+    style(id="bear", name="Bear", animal="bear", fur="8A5A3A", fur2="D9B48C", eye="20130C", pupil="160C07", pupilSize=0.9, eyeSize=0.8, inner="D9B48C", nose=True, chub=1.18, word="ROAR!"),
+    style(id="puppy", name="Puppy", animal="dog", pattern=3, fur="FFF4E2", fur2="A86A3D", eye="2A1B12", pupil="1B110B", pupilSize=0.9, outline="CDB79C", inner="A86A3D", nose=True, accessory="collar", accessoryColor="3E8EDE", word="WOOF!"),
+    style(id="santa", name="Santa Paws", accessory="santa"),
+    style(id="frog", name="Emoji", animal="picture", word="RIBBIT!"),
+]
+OWN = {b["id"]: b for b in BUILTINS}
+def title(s): b = OWN.get(s["id"]); return L("style." + s["id"]) if b and b["name"] == s["name"] else s["name"]
+def says(s): return L("word." + WORDS[s["word"]]) if s["word"] in WORDS else s["word"]
+def key(s): return json.dumps({k: v for k, v in s.items() if k not in ("id", "name")}, sort_keys=True) + Lang.now
+
+def clean(d):
+    """A style from a file: only known fields of the right kind."""
+    s = style(id=str(uuid.uuid4()).upper())
+    for k, v in d.items():
+        if k not in BASE or v is None: continue
+        if k == "animal": s[k] = v if v in ANIMALS else "cat"
+        elif k == "accessory": s[k] = v if v in WEARS else "none"
+        elif k == "pattern": s[k] = v if isinstance(v, int) and 0 <= v < len(PATTERNS) else 0
+        elif k == "nose": s[k] = bool(v)
+        elif isinstance(BASE[k], float):
+            if isinstance(v, (int, float)) and 0 <= v <= 4: s[k] = float(v)
+        elif k in ("name", "word", "emoji", "id", "imageFile"): s[k] = str(v).replace("\n", " ")[:80]
+        elif re.fullmatch(r"[0-9A-Fa-f]{6}", str(v)): s[k] = v
+    if s["imageFile"]: s["imageFile"] = os.path.basename(s["imageFile"])
+    return s
+
+def surprise():
+    hsb = lambda h, s, b: "%02X%02X%02X" % tuple(round(x * 255) for x in colorsys.hsv_to_rgb(h % 1, s, b)); r = random.uniform
+    h, dark, animal = r(0, 1), random.random() < 0.5, random.choice(["cat", "cat", "cat", "fox", "bunny", "bear", "dog"]); eye = hsb(h + 0.5, 0.65, 0.95)
+    names = [x.strip() for x in re.split("[,，、]", L("surprise.names")) if x.strip()] or ["Biscuit"]
+    return style(id=str(uuid.uuid4()).upper(), name=random.choice(names), animal=animal, word=CALLS[animal], pattern=random.randrange(6), fur=hsb(h, r(.15, .7), r(.1, .35) if dark else r(.75, 1)),
+                 fur2=hsb(h + r(-.08, .08), r(.2, .7), r(.6, 1) if dark else r(.3, .6)), eye=eye, accent=eye, pupil="101010", pupilSize=r(.6, .85), inner=hsb(.98, .3, .92), nose=random.random() < .5,
+                 accessory=random.choice(WEARS), accessoryColor=hsb(h + .35, .75, .85), chub=r(.88, 1.22), head=r(.9, 1.15), ears=r(.8, 1.25), tail=r(.7, 1.2), fluff=2.4 if animal == "fox" else r(.9, 1.9))
+
+def artwork(s):
+    """The PNG behind a "picture" character: the user's own image, or an emoji drawn large."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if s["imageFile"]:
+        src = CONFIG / s["imageFile"]; out = CACHE / (src.stem + ".png")
+        try:
+            if not out.exists(): GdkPixbuf.Pixbuf.new_from_file_at_size(str(src), 600, 600).savev(str(out), "png", [], [])
+            return str(out)
+        except GLib.Error: pass
+    emoji = s["emoji"] or "\U0001F43E"; out = CACHE / ("emoji-" + "-".join("%x" % ord(c) for c in emoji)[:120] + ".png")
+    if not out.exists():
+        big = cairo.ImageSurface(cairo.FORMAT_ARGB32, 480, 480); c = cairo.Context(big); l = PangoCairo.create_layout(c)
+        l.set_font_description(Pango.FontDescription("Noto Color Emoji 180")); l.set_text(emoji, -1); w, h = l.get_pixel_size()
+        k = min(1, 460 / max(w, h, 1)); c.translate(240 - w * k / 2, 240 - h * k / 2); c.scale(k, k); PangoCairo.show_layout(c, l); big.flush()
+        px, st = bytes(big.get_data()), big.get_stride(); rows = [y for y in range(480) if any(px[y * st + 3:(y + 1) * st:4])]; cols = [x for x in range(480) if any(px[x * 4 + 3::st])]
+        x, y, w, h = (cols[0], rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1) if rows and cols else (0, 0, 480, 480)
+        art = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h); c = cairo.Context(art); c.set_source_surface(big, -x, -y); c.paint(); art.write_to_png(str(out))
+    return str(out)
+
+def lines(s):
+    """The style as the engine wants it."""
+    o = {k: v for k, v in s.items() if k not in ("id", "name", "emoji", "imageFile")}
+    o.update(animal=ANIMALS.index(s["animal"]), accessory=WEARS.index(s["accessory"]), nose=int(s["nose"]), word=says(s).replace("\n", " "))
+    if s["animal"] == "picture": o["picture"] = artwork(s)
+    return "".join(f"style {k} {v}\n" for k, v in o.items()) + "apply\n"
+
+# ---- the two helpers: one draws the cat on the screen, one draws pictures for this window
+
+class Studio:
+    """Pictures on request, over a pipe."""
+    def __init__(self): self.p = None; self.last = None; self.cache = {}
+    def ask(self, text, answer=True):
+        if self.p is None or self.p.poll() is not None: self.p = subprocess.Popen([ENGINE, "--studio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE); self.last = None
+        self.p.stdin.write(text.encode()); self.p.stdin.flush()
+        if not answer: return None
+        head = self.p.stdout.read(8)
+        if len(head) < 8: raise OSError("cat-engine stopped")
+        w, h = struct.unpack("ii", head); return cairo.ImageSurface.create_for_data(bytearray(self.p.stdout.read(w * h * 4)), cairo.FORMAT_ARGB32, w, h, w * 4)
+    def wear(self, s): k = key(s); t = "" if k == self.last else lines(s); self.last = k; return t
+    def still(self, s, px, crop, move="idle", heading=-2.2, portrait=False):
+        k = (key(s), px, crop, move, heading)
+        if k not in self.cache:
+            if len(self.cache) > 300: self.cache.clear()
+            x, y, side = crop; text = self.wear(s) + f"still {move} 0 {heading} {x} {y} {side} {side} {px / side + 0.0001:.6f} {int(portrait)}\n"; self.cache[k] = self.ask(text)
+        return self.cache[k]
+    def thumb(self, s, px): return self.still(s, px, (52, 40, 136) if s["animal"] == "picture" else (52, 38, 142))
+    def head(self, s, px):
+        if s["animal"] == "picture": return self.still(s, px, (60, 46, 120))
+        side = 106 if s["animal"] == "bunny" else 78; return self.still(s, px, (120 - side / 2, 92, side), "sit", -1.75, True)
+    def icon(self, s, px):
+        """The head on a red tile."""
+        o = cairo.ImageSurface(cairo.FORMAT_ARGB32, px, px); c = cairo.Context(o); m, r = px * .02, px * .22; w = px - 2 * m
+        for x, y, a in ((m + w - r, m + r, -.5), (m + w - r, m + w - r, 0), (m + r, m + w - r, .5), (m + r, m + r, 1)): c.arc(x, y, r, a * 3.14159, (a + .5) * 3.14159)
+        c.close_path(); c.clip(); g = cairo.LinearGradient(0, 0, 0, px); g.add_color_stop_rgb(0, .871, .373, .463); g.add_color_stop_rgb(1, .663, .173, .275); c.set_source(g); c.paint()
+        pic = s["animal"] == "picture"; side = 132 if s["animal"] == "bunny" else 95; i = self.still(s, px, (52, 38, 136) if pic else (120 - side / 2, 80, side), "sit", -1.85, True); c.set_source_surface(i, 0, 0); c.paint(); return o
+    def close(self):
+        if self.p: self.p.stdin.close(); self.p.wait(3); self.p = None
+
+class Engine:
+    """The cat on the screen."""
+    def __init__(self, model, heard): self.model, self.heard = model, heard; self.p = None; self.fails = []; self.start()
+    def start(self):
+        self.log = tempfile.TemporaryFile(); self.p = subprocess.Popen([ENGINE, "--data", DATA], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        GLib.io_add_watch(self.p.stdout, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.hear); self.send_all()
+    def hear(self, f, what):
+        l = f.readline().decode().strip() if what & GLib.IO_IN else ""
+        if l: self.heard(l); return True
+        if self.p is None: return False
+        self.p.wait(); self.log.seek(0); why = self.log.read().decode(errors="replace").strip()[-600:]; now = time.monotonic(); self.fails = [t for t in self.fails if now - t < 60] + [now]
+        if len(self.fails) < 3: GLib.timeout_add(500, lambda: self.start())
+        else: self.p = None; self.heard("dead " + (why or "cat-engine"))
+        return False
+    def send(self, text):
+        try: self.p and (self.p.stdin.write(text.encode()), self.p.stdin.flush())
+        except OSError: pass            # it stopped: hear() starts it again and sends everything
+    def send_all(self): self.send(lines(self.model.current)); self.send_settings()
+    def send_settings(self):
+        s = self.model.set; self.send("".join(f"set {k} {int(v) if isinstance(v, bool) else v}\n" for k, v in dict(size=s["size"], opacity=s["opacity"], volume=s["soundVolume"], toy=s["toy"], hidePointer=s["hidePointer"], showDot=s["showDot"], hideTyping=s["hideTyping"], naps=s["naps"], sounds=s["sounds"], hideFullscreen=s["hideFullscreen"], enabled=s["enabled"]).items()))
+    def close(self):
+        p, self.p = self.p, None
+        if p:
+            p.stdin.close()
+            try: p.wait(3)
+            except subprocess.TimeoutExpired: p.kill()
+
+# ---- what is saved
+
+DEFAULTS = dict(selected="midnight", language="", toy="yarn", enabled=True, hidePointer=True, showDot=True, hideTyping=True, naps=True, sounds=True, hideFullscreen=True, size=72.0, opacity=1.0, soundVolume=0.5)
+
+class Model:
+    def __init__(self):
+        CONFIG.mkdir(parents=True, exist_ok=True); self.set = dict(DEFAULTS); self.custom = []; self.timer = 0
+        try:
+            for k, v in json.loads((CONFIG / "settings.json").read_text()).items():
+                if k in DEFAULTS and (type(v) is type(DEFAULTS[k]) or isinstance(DEFAULTS[k], float) and type(v) is int): self.set[k] = v
+        except (OSError, ValueError, AttributeError): pass
+        for k, a, b in (("size", 36, 150), ("opacity", .3, 1), ("soundVolume", .05, 1)): self.set[k] = min(b, max(a, float(self.set[k])))
+        if self.set["toy"] not in TOYS: self.set["toy"] = "yarn"
+        f = CONFIG / "styles.json"
+        try: self.custom = [clean(d) for d in json.loads(f.read_text())] if f.exists() else []
+        except (OSError, ValueError, AttributeError, TypeError): shutil.copy(f, CONFIG / time.strftime("styles-unreadable-%Y%m%d%H%M%S.json"))
+        Lang.load(); Lang.use(self.set["language"])
+    @property
+    def current(self): return next((s for s in self.custom + BUILTINS if s["id"] == self.set["selected"]), BUILTINS[0])
+    def save_soon(self):
+        if self.timer: GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(400, self.save)
+    def save(self):
+        self.timer = 0
+        for n, o in (("settings.json", self.set), ("styles.json", self.custom)):
+            try: t = CONFIG / (n + ".new"); t.write_text(json.dumps(o, ensure_ascii=False, indent=1)); t.replace(CONFIG / n)
+            except OSError as e: print("cat-cursor:", e, file=sys.stderr)      # disk full or locked: try again at the next change
+        return False
+    def edit(self, change):
+        """Changing a built-in style makes a copy first, so the originals always stay."""
+        old = self.current; s = dict(old); change(s)
+        if s == old: return False
+        if s["id"] in OWN:
+            if s["name"] == old["name"]: s["name"] = self.copy_name(title(old))
+            s["id"] = str(uuid.uuid4()).upper(); self.custom.append(s); self.set["selected"] = s["id"]
+        else: self.custom[next(i for i, x in enumerate(self.custom) if x["id"] == s["id"])] = s
+        return True
+    @staticmethod
+    def copy_name(n): a, _, b = L("edit.copyName").partition("{name}"); return n if n.startswith(a) and n.endswith(b) and len(n) > len(a + b) else L("edit.copyName", name=n)
+    def add(self, s): self.custom.append(s); self.set["selected"] = s["id"]
+    @property
+    def at_login(self): return AUTOSTART.exists()
+    @at_login.setter
+    def at_login(self, on):
+        if not on: AUTOSTART.unlink(missing_ok=True); return
+        AUTOSTART.parent.mkdir(parents=True, exist_ok=True); exe = str(pathlib.Path(__file__).resolve()) if SOURCE else "cat-cursor"
+        AUTOSTART.write_text(f'[Desktop Entry]\nType=Application\nName=Cat Cursor\nIcon=cat-cursor\nExec="{exe}" --background\nX-GNOME-Autostart-enabled=true\n')
+
+# ---- the window
+
+CSS = """
+window.cat, window.cat .bg { background: #EDC5C5; color: %(ink)s; }
+window.cat * { text-shadow: none; -gtk-icon-shadow: none; }
+window.cat label { color: inherit; }
+.title { font-weight: bold; font-size: 128%%; } .h { font-weight: bold; } .note { color: #6E3A40; font-size: 92%%; }
+.card { background: #FCF1E8; border-radius: 16px; }
+.pill, .tile { background: #FCF1E8; color: %(ink)s; border: 2px solid transparent; border-radius: 15px; box-shadow: none; outline: none; min-height: 0; }
+.pill { padding: 4px 11px; } .tile { padding: 5px 3px; border-radius: 12px; background: #FFFFFF; } .shelf .tile { background: #FCF1E8; } .shelf { padding-bottom: 12px; }
+.pill:hover, .tile:hover { background: #FFE3DC; } .pill:focus, .tile:focus { border-color: %(ink)s; }
+.pill.on, .tile.on, .pill:checked { background: %(accent)s; color: #FFFFFF; } .small { font-size: 85%%; }
+.card scale trough { background: #E8D3CB; border: none; min-height: 6px; border-radius: 3px; } .card scale highlight { background: %(accent)s; border: none; border-radius: 3px; }
+.card scale slider { background: #FFFFFF; border: 2px solid %(accent)s; box-shadow: none; min-width: 16px; min-height: 16px; border-radius: 10px; }
+switch { background: #D8BDB6; border: none; border-radius: 14px; box-shadow: none; font-size: 0; } switch:checked { background: %(accent)s; } switch slider { background: #FFFFFF; border: none; border-radius: 14px; box-shadow: none; min-width: 24px; min-height: 22px; margin: 2px; }
+.card entry { background: #FFFFFF; color: %(ink)s; border: 1px solid #DCC5BC; border-radius: 10px; box-shadow: none; } .card entry:focus { border-color: %(accent)s; }
+.dot { padding: 0; min-width: 24px; min-height: 24px; border-radius: 14px; border: 2px solid transparent; box-shadow: none; background-image: none; } .dot.on { border-color: %(ink)s; } .dot:focus { border-color: %(accent)s; }
+""" % dict(accent=ACCENT, ink=INK)
+PAINTS = ["050505", "FFFFFF", "8A5A3C", "F08A2C", "F3CB57", "D8382E", "F2A0B5", "8E4FD0", "3E86D0"]
+def cls(w, *names, on=True):
+    for n in names: (w.get_style_context().add_class if on else w.get_style_context().remove_class)(n)
+    return w
+def button(text, act, *names): b = cls(Gtk.Button(label=text), *names); b.connect("clicked", lambda _: act()); return b
+def label(text, *names, wrap=False, x=0.0):
+    l = cls(Gtk.Label(label=text, xalign=x), *names)
+    if wrap: l.set_line_wrap(True); l.set_max_width_chars(34)
+    return l
+def picture(surface): return Gtk.Image.new_from_surface(surface)
+
+class Window(Gtk.ApplicationWindow):
+    TABS = [("edit.coat", "coat"), ("edit.face", "face"), ("edit.shape", "shape"), ("edit.extras", "extras"), ("edit.sticker", "sticker"), ("tab.cursor", "cursor")]
+    def __init__(self, app):
+        super().__init__(application=app, title="Cat Cursor", default_width=1010, default_height=760, window_position=Gtk.WindowPosition.CENTER); cls(self, "cat")
+        self.app, self.model, self.studio = app, app.model, app.studio; self.tab, self.move, self.filling = 0, "idle", False; self.tick = self.back_to_idle = 0; self.frame = None; self.cost = 0; self.set_icon_name("cat-cursor"); self.build(); self.connect("destroy", lambda _: self.back_to_idle and GLib.source_remove(self.back_to_idle))
+
+    def build(self):
+        """The whole window. Built again when the language changes."""
+        if self.get_child(): self.get_child().destroy()
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, border_width=16); head = Gtk.Box(spacing=12); self.badge = Gtk.Image(); head.pack_start(self.badge, False, False, 0); head.pack_start(label("Cat Cursor", "title"), False, False, 0)
+        self.power = Gtk.Switch(valign=Gtk.Align.CENTER, active=self.model.set["enabled"]); self.power.connect("notify::active", lambda s, _: self.filling or self.app.toggle(s.get_active())); self.state = label("")
+        head.pack_end(self.power, False, False, 0); head.pack_end(self.state, False, False, 0); talk = cls(Gtk.MenuButton(label=L("word.meow") + "  " + Lang.all[Lang.now]["name"]), "pill"); talk.set_popup(self.languages()); talk.set_tooltip_text(L("language.title")); head.pack_end(talk, False, False, 0); page.pack_start(head, False, False, 0)
+
+        mid = Gtk.Box(spacing=16); left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6); self.stage = Gtk.DrawingArea(tooltip_text=L("stage.turn")); self.stage.set_size_request(436, 330); self.stage.connect("draw", self.draw); self.tick = 0; self.stage.add_tick_callback(self.live)
+        self.stage.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON1_MOTION_MASK); self.stage.connect("button-press-event", lambda _, e: setattr(self, "grab", e.x)); self.stage.connect("motion-notify-event", self.turn); left.pack_start(self.stage, True, True, 0)
+        moves = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=9, min_children_per_line=5, row_spacing=2, column_spacing=2, homogeneous=False); self.moves = {}
+        for m in MOVES: b = self.moves[m] = button(L("move." + m), lambda m=m: self.play(m, True), "pill", "small"); moves.add(b)
+        left.pack_start(moves, False, False, 0); mid.pack_start(left, True, True, 0)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); right.set_size_request(350, -1); bar = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, min_children_per_line=3, homogeneous=True, row_spacing=2, column_spacing=2); self.tabs = []
+        for i, (t, _) in enumerate(self.TABS): b = button(L(t), lambda i=i: self.open(i), "pill"); self.tabs.append(b); bar.add(b)
+        right.pack_start(bar, False, False, 0); self.panel = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER); cls(self.panel, "card"); right.pack_start(self.panel, True, True, 0); mid.pack_start(right, False, False, 0); page.pack_start(mid, True, True, 0)
+
+        row = Gtk.Box(spacing=8); row.pack_start(label(L("gallery.title"), "h"), False, False, 0); self.delete = button(L("gallery.delete"), self.ask_delete, "pill")
+        for b in (self.delete, button(L("gallery.copy"), self.duplicate, "pill"), button(L("gallery.surprise"), lambda: (self.model.add(surprise()), self.app.changed()), "pill")): row.pack_end(b, False, False, 0)
+        page.pack_start(row, False, False, 0); shelf = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER); self.shelf = cls(Gtk.Box(spacing=8), "shelf", "bg"); shelf.add(self.shelf); cls(shelf.get_child(), "bg"); shelf.connect("scroll-event", self.sideways); page.pack_start(shelf, False, False, 0)
+        self.add(page); page.show_all(); self.listed = self.form = None; self.play(self.move); self.refresh()
+
+    def sideways(self, w, e):
+        ok, dx, dy = e.get_scroll_deltas(); step = (dx + dy) * 60 if ok else {Gdk.ScrollDirection.UP: -90, Gdk.ScrollDirection.LEFT: -90}.get(e.direction, 90); a = w.get_hadjustment(); a.set_value(a.get_value() + step); return True
+
+    # languages
+    def languages(self):
+        m = Gtk.Menu(); group = None
+        def add(i, text):
+            nonlocal group
+            w = Gtk.RadioMenuItem(label=text, group=group); group = group or w; w.set_active(self.model.set["language"] == i); w.connect("activate", lambda w: w.get_active() and self.model.set["language"] != i and self.speak(i)); m.append(w)
+        add("", L("language.auto"))
+        for i, l in Lang.all.items(): add(i, l["name"])
+        m.append(Gtk.SeparatorMenuItem()); acts = [("language.add", self.add_language), ("language.create", self.create_language)]
+        if Lang.all[Lang.now]["file"]: acts.append(("language.remove", self.remove_language))
+        for t, f in acts: w = Gtk.MenuItem(label=L(t)); w.connect("activate", lambda _, f=f: f()); m.append(w)
+        m.show_all(); return m
+    def speak(self, i): self.model.set["language"] = i; Lang.load(); Lang.use(i); self.model.save_soon(); GLib.idle_add(self.respeak)
+    def respeak(self): self.build(); self.app.changed(); return False
+    def tell(self, text): d = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.OK, text="Cat Cursor", secondary_text=text); d.run(); d.destroy()
+    def file(self, text, action=Gtk.FileChooserAction.OPEN, kinds=(), name=None):
+        d = Gtk.FileChooserNative(title=text, transient_for=self, action=action)
+        if kinds: f = Gtk.FileFilter(); [f.add_mime_type(k) for k in kinds]; d.add_filter(f)
+        if name: d.set_current_name(name); d.set_do_overwrite_confirmation(True)
+        r = d.get_filename() if d.run() == Gtk.ResponseType.ACCEPT else None; d.destroy(); return r
+    def add_language(self):
+        f = self.file(L("language.pick"), kinds=("application/json",))
+        if not f: return
+        try: l = read_language(f)
+        except KeyError: return self.tell(L("language.bad", reason=L("language.badEmpty")))
+        except ValueError: return self.tell(L("language.bad", reason=L("language.badJson")))
+        except OSError as e: return self.tell(L("language.bad", reason=e))
+        i = re.sub(r"[^\w-]", "", l["code"]) or "own"; (CONFIG / "Languages").mkdir(parents=True, exist_ok=True); shutil.copy(f, CONFIG / "Languages" / (i + ".json")); self.speak(i)
+        GLib.idle_add(lambda: self.tell(L("language.added", name=l["name"], done=len(l["texts"]), total=len(Lang.all["en"]["texts"]))))
+    def create_language(self):
+        f = self.file(L("language.create"), Gtk.FileChooserAction.SAVE, name="my-language.json")
+        if not f: return
+        try: shutil.copy(DATA / "Languages/en.json", f); self.tell(L("language.created"))
+        except OSError as e: self.tell(str(e))
+    def remove_language(self): Lang.all[Lang.now]["file"].unlink(missing_ok=True); self.speak("")
+
+    # the big preview
+    def play(self, move, sound=False):
+        self.move = move; self.studio.ask(f"play {move} {self.model.set['toy']}\n", False)
+        for m, b in self.moves.items(): cls(b, "on", on=m == move)
+        if sound: self.app.sound(move)
+        if self.back_to_idle: GLib.source_remove(self.back_to_idle); self.back_to_idle = 0
+        lasts = dict(leftPaw=.42, rightPaw=.42, bothPaws=.5, fall=2.6, purr=2, stretch=1.3, wake=.9, meow=1.1).get(move)
+        if lasts: self.back_to_idle = GLib.timeout_add(int(lasts * 1000), self.idle)
+    def idle(self): self.back_to_idle = 0; self.play("idle"); return False
+    def turn(self, w, e): self.studio.ask(f"turn {(e.x - self.grab) * 0.014:.4f}\n", False); self.grab = e.x
+    def live(self, w, clock):
+        now = clock.get_frame_time(); dt = (now - self.tick) / 1e6 if self.tick else 1 / 60
+        if dt < max(0.012, 2 * self.cost): return True        # without a graphics card, leave time for everything else
+        self.tick = now; began = time.monotonic(); k = w.get_scale_factor(); size = min(w.get_allocated_width() / 240, w.get_allocated_height() / 180)
+        try: self.frame = self.studio.ask(self.studio.wear(self.model.current) + f"live {dt:.4f} {size * k:.4f}\n"); self.frame.set_device_scale(k, k)
+        except OSError: self.frame = None
+        self.cost = time.monotonic() - began; w.queue_draw(); return True
+    def draw(self, w, c):
+        W, H = w.get_allocated_width(), w.get_allocated_height(); c.save(); c.translate(W / 2, H * .74); c.scale(min(W * .36, 170), min(H * .19, 64)); c.arc(0, 0, 1, 0, 6.2832); c.restore(); c.set_source_rgba(0, 0, 0, .06); c.fill()
+        if self.frame: k = w.get_scale_factor(); fw, fh = self.frame.get_width() / k, self.frame.get_height() / k; c.set_source_surface(self.frame, (W - fw) / 2, H * .8 - fh * .74); c.paint()
+
+    # everything that follows the chosen style
+    def refresh(self):
+        s, m = self.model.current, self.model; self.filling = True; self.power.set_active(m.set["enabled"]); self.state.set_text(L("state.on" if m.set["enabled"] else "state.off")); self.filling = False
+        self.badge.set_from_surface(self.studio.icon(s, 36)); self.delete.set_visible(s["id"] not in OWN); l = list(reversed(m.custom)) + BUILTINS; now = [s["id"]] + [(x["id"], title(x), key(x)) for x in l]
+        if now != self.listed:
+            self.listed = now; self.shelf.foreach(lambda w: w.destroy())
+            for x in l:
+                b = cls(Gtk.Button(), "tile"); cls(b, "on", on=x["id"] == s["id"]); box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); box.pack_start(picture(self.studio.thumb(x, 72)), False, False, 0); t = label(title(x), "small", x=.5); t.set_ellipsize(Pango.EllipsizeMode.END); t.set_max_width_chars(9); box.pack_start(t, False, False, 0)
+                b.add(box); b.connect("clicked", lambda _, i=x["id"]: (m.set.update(selected=i), self.app.changed())); self.shelf.pack_start(b, False, False, 0)
+                if x["id"] == s["id"]: b.connect_after("size-allocate", self.show_chosen)
+            self.shelf.show_all()
+        self.fill()
+    def show_chosen(self, b, a):
+        if getattr(b, "seen", False): return
+        b.seen = True; GLib.idle_add(lambda: self.shelf.get_parent().get_hadjustment().clamp_page(a.x, a.x + a.width) and False)
+    def duplicate(self): s = dict(self.model.current); s["name"] = self.model.copy_name(title(s)); s["id"] = str(uuid.uuid4()).upper(); self.model.add(s); self.app.changed()
+    def ask_delete(self):
+        s = self.model.current; d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.CANCEL, text=L("delete.ask", name=title(s)), secondary_text=L("delete.warning")); d.add_button(L("gallery.delete"), Gtk.ResponseType.YES); ok = d.run() == Gtk.ResponseType.YES; d.destroy()
+        if ok: self.model.custom = [x for x in self.model.custom if x["id"] != s["id"]]; self.model.set["selected"] = "midnight"; self.app.changed()
+
+    # the form on the right. It is only rebuilt when other rows are needed, so typing keeps its place.
+    def open(self, i): self.tab = i; self.form = None; self.fill(); self.panel.get_vadjustment().set_value(0)
+    def fill(self):
+        s = self.model.current; pic = s["animal"] == "picture"; tab = 0 if pic and 0 < self.tab < 4 else self.tab
+        for i, b in enumerate(self.tabs): cls(b, "on", on=i == tab); b.set_sensitive(not (pic and 0 < i < 4))
+        need = (tab,) if tab == 5 else (tab, s["animal"], s["pattern"] == 0, s["accessory"] == "none")
+        if need != self.form:
+            self.form = need; self.updates = []; self.panel.foreach(lambda w: w.destroy()); self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, border_width=14); self.put(label(L(self.TABS[tab][0]), "title")); getattr(self, "form_" + self.TABS[tab][1])(s); view = Gtk.Viewport(); view.add(self.side); cls(view, "card"); self.panel.add(view); self.panel.show_all()
+        self.filling = True; [u(s) for u in self.updates]; self.filling = False
+    def put(self, w, gap=0): self.side.pack_start(w, False, False, gap); return w
+    def edit(self, change):
+        if not self.filling and self.model.edit(change): self.app.changed()
+    def setting(self, k, v):
+        if not self.filling: self.model.set[k] = v; self.app.settings_changed()
+    def row(self, text, w): self.put(label(text)); self.put(w); w.set_margin_bottom(8); w.get_accessible().set_name(text); return w
+    def words(self, text, get, put, most=40):
+        e = Gtk.Entry(max_length=most); e.connect("changed", lambda e: self.edit(lambda s: put(s, e.get_text()))); self.updates.append(lambda s: e.get_text() == get(s) or e.set_text(get(s))); return self.row(text, e)
+    def slide(self, text, lo, hi, get, put, wait=0):
+        w = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, (hi - lo) / 100); w.set_draw_value(False); w.connect("value-changed", lambda w: self.filling or put(w.get_value())); self.updates.append(lambda s: abs(w.get_value() - get(s)) < 1e-4 or w.set_value(get(s))); return self.row(text, w)
+    def amount(self, text, k, lo, hi): return self.slide(text, lo, hi, lambda s: s[k], lambda v: self.edit(lambda s: s.update({k: round(v, 3)})))
+    def check(self, text, get, put):
+        b = Gtk.Box(spacing=8); l = label(text, wrap=True); w = Gtk.Switch(valign=Gtk.Align.CENTER); w.get_accessible().set_name(text); w.connect("notify::active", lambda w, _: self.filling or put(w.get_active())); b.pack_start(l, True, True, 0); b.pack_end(w, False, False, 0); self.updates.append(lambda s: w.set_active(get())); self.put(b, 3); return w
+    def tiles(self, text, l, get, choose, draw, columns=4):
+        g = Gtk.Grid(row_spacing=5, column_spacing=5, column_homogeneous=True); all = []
+        for n, (v, name) in enumerate(l):
+            b = cls(Gtk.Button(), "tile"); x = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); i = Gtk.Image(); x.pack_start(i, False, False, 0); t = label(name, "small", wrap=True, x=.5); t.set_max_width_chars(9); t.set_justify(Gtk.Justification.CENTER); x.pack_start(t, True, True, 0); b.add(x); b.connect("clicked", lambda _, v=v: choose(v)); g.attach(b, n % columns, n // columns, 1, 1); all.append((v, b, i))
+        def update(s):
+            for v, b, i in all: cls(b, "on", on=get(s) == v); i.set_from_surface(draw(s, v))
+        self.updates.append(update); return self.row(text, g)
+    def looks(self, text, l, get, put): return self.tiles(text, l, get, lambda v: self.edit(lambda s: put(s, v)), lambda s, v: self.studio.thumb((lambda c: (put(c, v), c)[1])(dict(s)), 50))
+    def tint(self, text, k):
+        r = Gtk.Box(spacing=3); any = Gtk.ColorButton(tooltip_text=L("edit.anyColour")); any.connect("color-set", lambda b: put("%02X%02X%02X" % tuple(round(x * 255) for x in list(b.get_rgba())[:3]))); put = lambda h: self.edit(lambda s: s.update({k: h})); r.pack_start(any, False, False, 0); dots = []
+        for h in PAINTS:
+            b = cls(Gtk.Button(valign=Gtk.Align.CENTER), "dot"); b.get_accessible().set_name(f"{text} #{h}"); p = Gtk.CssProvider(); p.load_from_data(f"button {{ background-color: #{h}; }}".encode()); b.get_style_context().add_provider(p, 800); b.connect("clicked", lambda _, h=h: put(h)); r.pack_start(b, False, False, 0); dots.append((h, b))
+        def update(s): c = Gdk.RGBA(); c.parse("#" + s[k]); any.set_rgba(c); [cls(b, "on", on=h == s[k].upper()) for h, b in dots]
+        self.updates.append(update); return self.row(text, r)
+
+    def form_coat(self, s):
+        self.words(L("edit.name"), title, lambda s, v: v and v != title(s) and s.update(name=v)); note = self.put(label(L("edit.copyNote"), "note", wrap=True)); note.set_no_show_all(True); self.updates.append(lambda s: note.set_visible(s["id"] in OWN))
+        def animal(s, a):
+            if s["word"] == CALLS[s["animal"]]: s["word"] = CALLS[a]
+            if a == "fox": s["fluff"] = 2.4
+            elif s["animal"] == "fox": s["fluff"] = 1.0
+            s["animal"] = a
+        self.looks(L("edit.character"), [(a, L("animal." + a)) for a in ANIMALS], lambda s: s["animal"], animal)
+        if s["animal"] == "picture":
+            e = self.words(L("edit.emoji"), lambda s: s["emoji"], lambda s, v: s.update(emoji=v.strip()[-12:] if len(v) < 13 else v[-1:], imageFile=None)); e.set_property("show-emoji-icon", True); self.put(button(L("edit.ownPicture"), self.own_picture, "tile")); return
+        self.looks(L("edit.pattern"), [(i, L("pattern." + p)) for i, p in enumerate(PATTERNS)], lambda s: s["pattern"], lambda s, v: s.update(pattern=v)); self.tint(L("edit.mainColour"), "fur")
+        if s["pattern"] or s["animal"] == "bear": self.tint(L("edit.secondColour"), "fur2")
+        self.tint(L("edit.insideEars"), "inner")
+    def form_face(self, s):
+        self.amount(L("edit.eyeSize"), "eyeSize", .6, 1.4); self.amount(L("edit.pupilSize"), "pupilSize", .3, .95); self.tint(L("edit.eyes"), "eye"); self.tint(L("edit.pupils"), "pupil")
+        if s["animal"] in ("cat", "bunny", "bear"): self.check(L("edit.nose"), lambda: self.model.current["nose"], lambda v: self.edit(lambda s: s.update(nose=v)))
+    def form_shape(self, s):
+        for t, k, lo, hi in (("body", "chub", .8, 1.35), ("head", "head", .8, 1.25), ("ears", "ears", .5, 1.5), ("tail", "tail", .4, 1.3)) + (() if s["animal"] in ("bunny", "bear") else (("fluff", "fluff", .8, 3),)): self.amount(L("edit." + t), k, lo, hi)
+    def form_extras(self, s):
+        self.looks(L("edit.wearing"), [(w, L("wear." + w)) for w in WEARS], lambda s: s["accessory"], lambda s, v: s.update(accessory=v))
+        if s["accessory"] != "none": self.tint(L("edit.itsColour"), "accessoryColor")
+    def form_sticker(self, s): self.amount(L("edit.edgeWidth"), "outlineWidth", 0, 2); self.tint(L("edit.edgeColour"), "outline"); self.words(L("edit.says"), says, lambda s, v: v != says(s) and s.update(word=v), 10); self.tint(L("edit.hearts"), "accent")
+    def form_cursor(self, _):
+        c = self.model.set; level = lambda t, k, lo, hi, after=lambda: None: self.slide(L(t), lo, hi, lambda s: c[k], lambda v: (self.setting(k, round(v, 3)), after())); check = lambda t, k, after=lambda v: None: self.check(L(t), lambda: c[k], lambda v: (self.setting(k, v), after(v))); line = lambda: self.put(Gtk.Separator(), 6)
+        level("cursor.size", "size", 36, 150); level("cursor.opacity", "opacity", .3, 1); line()
+        def toy(v): self.setting("toy", v); v != "none" and self.play("play"); self.fill()
+        self.tiles(L("toy.title"), [(t, L("toy." + t)) for t in TOYS], lambda s: c["toy"], toy, lambda s, v: self.studio.ask(f"toy {v} 46\n"), 3); self.put(label(L("toy.note"), "note", wrap=True)); line()
+        dot = None; check("cursor.hideArrow", "hidePointer", lambda v: dot.set_sensitive(v)); dot = check("cursor.dot", "showDot"); dot.set_sensitive(c["hidePointer"]); check("cursor.typing", "hideTyping"); check("cursor.naps", "naps"); check("cursor.fullscreen", "hideFullscreen"); line()
+        vol = None; check("cursor.sounds", "sounds", lambda v: (vol.set_sensitive(v), self.app.sound("meow"))); vol = level("cursor.volume", "soundVolume", .05, 1, lambda: self.app.sound("meow")); vol.set_sensitive(c["sounds"]); line()
+        def login(v):
+            try: self.model.at_login = v
+            except OSError as e: self.tell(str(e))
+        self.check(L("cursor.login"), lambda: self.model.at_login, login); line(); self.put(label(L("cursor.reactsTitle"), "h")); self.put(label("\n".join(L("reacts." + k) for k in ("click", "drag", "scroll", "volume", "gentle", "hard", "opening", "alone")), "note", wrap=True))
+        if self.app.hotkey: self.put(label(L("cursor.shortcut", keys="Ctrl + Alt + Shift + C"), "note", wrap=True))
+    def own_picture(self):
+        f = self.file(L("picture.pick"), kinds=("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"))
+        if not f: return
+        try: GdkPixbuf.Pixbuf.new_from_file_at_size(f, 32, 32); n = str(uuid.uuid4()).upper() + pathlib.Path(f).suffix; shutil.copy(f, CONFIG / n)
+        except (GLib.Error, OSError): return self.tell(L("picture.bad"))
+        self.edit(lambda s: s.update(animal="picture", imageFile=n))
+
+# ---- the app: tray icon, menu, and one running copy
+
+class App(Gtk.Application):
+    def __init__(self): super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE | (Gio.ApplicationFlags.NON_UNIQUE if os.environ.get("CATCURSOR_DIR") else 0)); self.window = self.tray = self.engine = None; self.yarn = False; self.hotkey = True; self.icon = 0
+    def do_startup(self):
+        Gtk.Application.do_startup(self); g = Gtk.Settings.get_default(); g.set_property("gtk-theme-name", "Adwaita"); g.set_property("gtk-application-prefer-dark-theme", False)
+        p = Gtk.CssProvider(); p.load_from_data(CSS.encode()); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.model = Model(); self.studio = Studio(); self.engine = Engine(self.model, self.heard); self.hold(); self.make_tray(); self.changed(False)
+        for s in (2, 15): GLib.unix_signal_add(GLib.PRIORITY_HIGH, s, lambda: self.quit() or False)
+    def do_command_line(self, c):
+        if "--background" not in c.get_arguments(): self.open()
+        return 0
+    def do_shutdown(self):
+        if self.engine: self.engine.close(); self.studio.close(); self.model.save()
+        Gtk.Application.do_shutdown(self)
+    def open(self, *_):
+        if not self.window: self.window = Window(self); self.window.connect("destroy", lambda _: setattr(self, "window", None))
+        self.window.show(); self.window.present()
+
+    def heard(self, l):
+        what, _, rest = l.partition(" ")
+        if what == "toggle": self.toggle(not self.model.set["enabled"])
+        elif what == "yarn": self.yarn = rest == "1"; self.fill_menu()
+        elif what == "hotkey": self.hotkey = rest == "1"
+        elif what == "dead": self.open(); self.window.tell(L("error.stopped", reason=rest))
+    def toggle(self, on): self.model.set["enabled"] = on; self.settings_changed(); self.window and self.window.refresh(); self.fill_menu()
+    def settings_changed(self): self.engine.send_settings(); self.model.save_soon()
+    def sound(self, move): self.model.set["sounds"] and self.engine.send(f"sound {move}\n")
+    def changed(self, save=True):
+        """Another style, or the style was changed."""
+        self.engine.send(lines(self.model.current)); self.fill_menu(); self.window and self.window.refresh()
+        if save: self.model.save_soon()
+        if self.icon: GLib.source_remove(self.icon)
+        self.icon = GLib.timeout_add(300, self.draw_icon)       # once things settle
+
+    def make_tray(self):
+        self.menu = Gtk.Menu()
+        if Indicator: self.tray = Indicator.Indicator.new("cat-cursor", "cat-cursor", Indicator.IndicatorCategory.APPLICATION_STATUS); self.tray.set_title("Cat Cursor"); self.tray.set_status(Indicator.IndicatorStatus.ACTIVE)
+        else: self.tray = Gtk.StatusIcon(title="Cat Cursor", icon_name="cat-cursor"); self.tray.connect("activate", self.open); self.tray.connect("popup-menu", lambda i, b, t: self.menu.popup(None, None, Gtk.StatusIcon.position_menu, i, b, t))
+    def draw_icon(self):
+        self.icon = 0; CACHE.mkdir(parents=True, exist_ok=True); f = CACHE / f"tray-{int(time.time() * 1000)}.png"      # a new name each time, or panels keep the old picture
+        for old in CACHE.glob("tray-*.png"): old.unlink(missing_ok=True)
+        self.studio.head(self.model.current, 48).write_to_png(str(f)); self.tray.set_icon_full(str(f), "Cat Cursor") if Indicator else self.tray.set_from_file(str(f)); return False
+    def fill_menu(self):
+        m, s = self.menu, self.model.set; m.foreach(lambda w: w.destroy())
+        def add(text, act, to=m, on=None):
+            w = Gtk.MenuItem(label=text) if on is None else Gtk.CheckMenuItem(label=text, active=on); w.connect("activate", lambda _: act()); to.append(w); return w
+        add(L("menu.off" if s["enabled"] else "menu.on"), lambda: self.toggle(not self.model.set["enabled"])); m.append(Gtk.SeparatorMenuItem()); sub = Gtk.Menu()
+        for x in BUILTINS + self.model.custom: add(title(x), lambda i=x["id"]: (s.update(selected=i), self.changed()), sub, x["id"] == self.model.current["id"])
+        Gtk.MenuItem.set_submenu(add(L("menu.style"), lambda: None), sub); add(L("menu.yarnAway" if self.yarn else "menu.yarnThrow"), lambda: self.engine.send("yarn\n")).set_sensitive(s["enabled"])
+        def sounds(): s["sounds"] = not s["sounds"]; self.settings_changed(); self.sound("meow"); self.window and self.window.fill()
+        add(L("menu.sounds"), sounds, on=s["sounds"]); m.append(Gtk.SeparatorMenuItem()); add(L("menu.customize"), self.open); add(L("menu.quit"), self.quit); m.show_all()
+        if Indicator: self.tray.set_menu(m)
+
+def main():
+    try: locale.setlocale(locale.LC_ALL, "")
+    except locale.Error: pass
+    if "--icons" in sys.argv:           # for packaging: draws the app's own icon in its usual sizes
+        Lang.load(); s = Studio(); out = pathlib.Path(sys.argv[sys.argv.index("--icons") + 1]); [s.icon(BUILTINS[0], n).write_to_png(str(out / f"{n}.png")) for n in (48, 64, 128, 256)]; s.close(); return 0
+    GLib.set_prgname("cat-cursor"); GLib.set_application_name("Cat Cursor")
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):       # Wayland lets no program see the mouse or hide its arrow
+        Lang.load(); Lang.use(""); d = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text="Cat Cursor", secondary_text=L("error.wayland")); d.run(); return 1
+    return App().run(sys.argv)
+
+if __name__ == "__main__": sys.exit(main())
