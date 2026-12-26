@@ -8,6 +8,12 @@ This is a Linux-only fork of [Cat Cursor](https://github.com/brocketdesign/cat-c
 
 *По-русски: курсор мыши превращается в кота, который бегает за мышью. Это форк только для Linux: сеанс X11 или KDE Plasma 6 на Wayland. Программа говорит по-русски, если система на русском.*
 
+## Video
+
+[![A black cat on a demo page, with a button for each move](docs/concept.jpg)](docs/concept.mp4)
+
+Click the picture for the video (1:35, with sound). It shows the "Cat cursor" concept, not this app. The original project names [the concept by bitan paul](https://x.com/bitan_builds/status/2136065279038029899) as its inspiration.
+
 ## Install
 
 Build the package (see below), then:
