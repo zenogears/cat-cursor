@@ -10,9 +10,9 @@ This is a Linux-only fork of [Cat Cursor](https://github.com/brocketdesign/cat-c
 
 ## Video
 
-[![A black cat on a demo page, with a button for each move](docs/concept.jpg)](docs/concept.mp4)
+![A black cat runs to a file, opens its menu, drags a copy and plays with yarn](docs/concept.gif)
 
-Click the picture for the video (1:35, with sound). It shows the "Cat cursor" concept, not this app. The original project names [the concept by bitan paul](https://x.com/bitan_builds/status/2136065279038029899) as its inspiration.
+The first 16 seconds. [Download the whole video](https://github.com/zenogears/cat-cursor/raw/linux/docs/concept.mp4) (1:35, 5 MB, with sound); GitHub does not play it in the browser. It shows the "Cat cursor" concept, not this app. The original project names [the concept by bitan paul](https://x.com/bitan_builds/status/2136065279038029899) as its inspiration.
 
 ## Install
 
