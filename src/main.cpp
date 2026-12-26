@@ -4,12 +4,10 @@
 //   yarn                    throws the ball of yarn, or puts it away
 //   sound <move>            plays the sound of a move
 // It answers with "ready", "toggle" (the shortcut was pressed), "yarn 0|1" and "hotkey 0|1". It ends when its input ends.
+// With --wayland it runs in KDE Plasma, where app/plasma adds lines of its own: see told() in wayland.cpp.
 // With --studio it draws pictures for the settings window instead: see studio() below.
 #include "audio.h"
-#include "follower.h"
-#include "x11.h"
-#include <X11/extensions/XInput2.h>
-#include <X11/extensions/Xfixes.h>
+#include "desktop.h"
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -22,7 +20,7 @@
 using namespace cat;
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static void say(const std::string &s) { std::string l = s + "\n"; if (write(1, l.data(), l.size()) < 0) {} }
+void cat::say(const std::string &s) { std::string l = s + "\n"; if (write(1, l.data(), l.size()) < 0) {} }
 template <size_t N> static int indexOf(const char *const (&l)[N], const std::string &s, int other) { for (size_t i = 0; i < N; i++) if (s == l[i]) return i; return other; }
 
 /// Splits what arrives on the standard input into lines, without waiting.
@@ -48,8 +46,8 @@ struct Yarn {
     static constexpr double R = 17;
     bool present() const { return bool(win); }
     bool moving() const { return win && (grabbed || cat::hypot(vx, vy) > 3); }
-    void toss(Desktop &k, bool composited) {
-        auto m = k.mouse(); S = k.scale; win = std::make_unique<Layer>(k.d, composited, true); painted = false;
+    void toss(Desktop &k) {
+        auto m = k.mouse(); S = k.unit; win = k.layer(Layer::yarn); painted = false;
         x = lx = m.x; y = ly = m.y; vx = cat::random(380, 620) * (cat::random(0, 1) < 0.5 ? 1 : -1) * S; vy = cat::random(-300, 300) * S;
     }
     void remove() { win.reset(); grabbed = false; }
@@ -65,17 +63,17 @@ struct Yarn {
             x += vx * dt; y += vy * dt; spin += vx * dt / r; double f = std::exp(-1.5 * dt); vx *= f; vy *= f;
             if (cat::hypot(vx, vy) < 3) vx = vy = 0;
             if (was) {
-                auto b = k.screenAt(int(x), int(y)); double r0 = b.x + r, r1 = b.x + b.width - r, t0 = b.y + r, t1 = b.y + b.height - r;
+                auto b = k.screenAt(int(x), int(y)); double r0 = b.x + r, r1 = b.x + b.w - r, t0 = b.y + r, t1 = b.y + b.h - r;
                 if (x < r0) { x = r0; vx = std::fabs(vx) * 0.7; } if (x > r1) { x = r1; vx = -std::fabs(vx) * 0.7; }
                 if (y < t0) { y = t0; vy = std::fabs(vy) * 0.7; } if (y > t1) { y = t1; vy = -std::fabs(vy) * 0.7; }
             }
         }
-        if (moving() || was || !painted) { drawYarn(pic, spin, S); win->present(pic, int(x - pic.w / 2.0), int(y - pic.h / 2.0), 1); painted = true; }
+        if (moving() || was || !painted) { double q = k.ratio(int(x), int(y)); drawYarn(pic, spin, S * q); win->present(pic, int(x - pic.w / q / 2), int(y - pic.h / q / 2), 1, q); painted = true; }
     }
 };
 
-static void drawDot(Surface &s, double scale) {
-    int n = int(std::ceil(11 * scale)) | 1; s.resize(n, n); double m = (n - 1) / 2.0, r = 4.5 * scale, q = r - 1.5 * scale;
+static void drawDot(Surface &s, double scale, double ratio) {
+    int n = int(std::ceil(11 * scale)) | 1; n = int(std::lround(n * ratio)); scale *= ratio; s.resize(n, n); double m = (n - 1) / 2.0, r = 4.5 * scale, q = r - 1.5 * scale;
     for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
         double d = cat::hypot(x - m, y - m), out = std::clamp(r - d + 0.5, 0.0, 1.0), in = std::clamp(q - d + 0.5, 0.0, 1.0); uint32_t a = out * 255, g = (255 * (1 - in) + 64 * in) * out;
         s.px[size_t(y) * n + x] = a << 24 | g << 16 | g << 8 | g;
@@ -86,11 +84,12 @@ static void drawDot(Surface &s, double scale) {
 
 struct Settings { double size = 72, opacity = 1, volume = 0.5; Plaything toy = Plaything::yarn; bool enabled = false, hidePointer = true, showDot = true, hideTyping = true, naps = true, sounds = true, hideFullscreen = true; };
 
-static int overlay(const std::string &data) {
-    Desktop desk; Renderer gpu; Pointer pointer(desk.d); Audio audio(data + "/Sounds"); audio.listen();
-    Settings set; Style style, next; Follower f; Yarn yarn; Input in; Surface pic, dot; drawDot(dot, desk.scale);
-    const double S = desk.scale; bool composited = desk.composited(), yarnAsked = false;
-    auto cat = std::make_unique<Layer>(desk.d, composited, false), spot = std::make_unique<Layer>(desk.d, composited, false);
+static int overlay(const std::string &data, bool wayland) {
+    auto desktop = wayland ? openWayland() : openX11(); Desktop &desk = *desktop; Renderer gpu; Audio audio(data + "/Sounds"); audio.listen();
+    Settings set; Style style, next; Follower f; Yarn yarn; Input in; Surface pic, dot;
+    const double S = desk.unit; bool composited = desk.composited(), yarnAsked = false; double dotRatio = 0;
+    auto cat = desk.layer(Layer::cat), spot = desk.layer(Layer::spot);
+    pic.resize(int(CANVAS_W), int(CANVAS_H)); drawLive(gpu, pic, f.anim, style, 1);       // the first picture can take seconds while the driver prepares: the arrow stays until then
     auto at = desk.mouse(); f.jump({at.x / S + 60, -at.y / S + 30});
     double before = now(), slow = 1, fade = 0, frame = 1 / desk.refreshRate(), sinceRaise = 0; bool typing = false, away = false, was = false;
     say("ready"); say(std::string("hotkey ") + (desk.hotkey ? "1" : "0"));
@@ -107,56 +106,45 @@ static int overlay(const std::string &data) {
             else if (k == "toy") set.toy = Plaything(indexOf(TOYS, l, 2)); else if (k == "enabled") set.enabled = on; else if (k == "hidePointer") set.hidePointer = on; else if (k == "showDot") set.showDot = on;
             else if (k == "hideTyping") set.hideTyping = on; else if (k == "naps") set.naps = on; else if (k == "sounds") set.sounds = on; else if (k == "hideFullscreen") set.hideFullscreen = on;
         }
+        else desk.told(what, l);
     };
 
     while (true) {
         in.read(0, listen); if (in.over) break;
-        MouseSample m; int keys = 0;
-        while (XPending(desk.d)) {
-            XEvent e; XNextEvent(desk.d, &e);
-            if (e.type == GenericEvent && e.xcookie.extension == desk.xi && XGetEventData(desk.d, &e.xcookie)) {
-                if (e.xcookie.evtype == XI_RawKeyPress) keys++;         // only that a key went down: which one is never looked at
-                else if (e.xcookie.evtype == XI_RawButtonPress) switch (static_cast<XIRawEvent *>(e.xcookie.data)->detail) { case 1: m.leftClicks++; break; case 2: m.otherClicks++; break; case 3: m.rightClicks++; break; case 4: m.scroll += 6; break; case 5: m.scroll -= 6; break; default: break; }
-                XFreeEventData(desk.d, &e.xcookie);
-            }
-            else if (e.type == desk.cursorEvent + XFixesCursorNotify) pointer.changed();
-            else if (e.type == KeyPress) say("toggle");                 // the only key this window ever gets is the shortcut
-            else if (e.type == ButtonPress && yarn.present() && e.xbutton.window == yarn.win->id()) { if (e.xbutton.button == 3) yarn.remove(); else if (e.xbutton.button == 1) { yarn.grabbed = true; yarn.vx = yarn.vy = 0; } }
-            else if (e.type == VisibilityNotify && e.xvisibility.state != VisibilityUnobscured) { for (Layer *l : {cat.get(), spot.get(), yarn.win.get()}) if (l && l->id() == e.xvisibility.window) l->covered = true; }
-            else desk.windowEvent(e);
-        }
+        Events e; desk.read(e); MouseSample &m = e.m;
+        if (yarn.present() && e.away) yarn.remove(); else if (yarn.present() && e.grab) { yarn.grabbed = true; yarn.vx = yarn.vy = 0; }
         double t = now(), dt = std::clamp(t - before, 0.001, 0.05); before = t; slow += dt; sinceRaise += dt; at = desk.mouse();
         if (slow > 0.2) {       // things that only need checking a few times a second
             slow = 0; away = set.hideFullscreen && desk.fullscreen();
-            if (desk.composited() != composited) { composited = !composited; bool ball = yarn.present(); cat = std::make_unique<Layer>(desk.d, composited, false); spot = std::make_unique<Layer>(desk.d, composited, false); if (ball) { yarn.win = std::make_unique<Layer>(desk.d, composited, true); yarn.painted = false; } }
+            if (desk.composited() != composited) { composited = !composited; cat = desk.layer(Layer::cat); spot = desk.layer(Layer::spot); if (yarn.present()) { yarn.win = desk.layer(Layer::yarn); yarn.painted = false; } }
         }
-        if (sinceRaise > 0.25 && (cat->covered || spot->covered || (yarn.present() && yarn.win->covered))) { cat->raise(); if (yarn.present()) yarn.win->raise(); spot->raise(); sinceRaise = 0; }
-        if (yarnAsked && set.enabled) { if (yarn.present()) yarn.remove(); else yarn.toss(desk, composited); }
+        if (sinceRaise > 0.25) { desk.raise({cat.get(), yarn.win.get(), spot.get()}); sinceRaise = 0; }
+        if (yarnAsked && set.enabled) { if (yarn.present()) yarn.remove(); else yarn.toss(desk); }
         yarnAsked = false; if (!set.enabled) yarn.remove();
         if (yarn.present() != was) { was = yarn.present(); say(std::string("yarn ") + (was ? "1" : "0")); }
 
         auto volume = audio.changed();
-        if (!set.enabled) {
-            pointer.hide(false); cat->hide(); spot->hide(); fade = 0; typing = false; f.jump({at.x / S + 60, -at.y / S + 30}); XFlush(desk.d);
-            pollfd p[2] = {{0, POLLIN, 0}, {ConnectionNumber(desk.d), POLLIN, 0}}; if (!XPending(desk.d)) poll(p, 2, 1000); continue;
+        if (!set.enabled || !desk.ready()) {
+            desk.hideArrow(false); cat->hide(); spot->hide(); fade = 0; typing = false; f.jump({at.x / S + 60, -at.y / S + 30}); desk.flush();
+            pollfd p[2] = {{0, POLLIN, 0}, {desk.fd(), POLLIN, 0}}; if (!desk.pending()) poll(p, 2, 1000); continue;
         }
-        m.p = {at.x / S, -at.y / S}; m.left = at.left; m.right = at.right; m.other = at.other; m.volume = volume; m.busy = pointer.busy(); m.small = desk.menuOpen(); m.typed = keys > 0;
+        m.p = {at.x / S, -at.y / S}; m.left = at.left; m.right = at.right; m.other = at.other; m.volume = volume; m.busy = desk.busy(); m.small = desk.menuOpen();
         if (m.typed && set.hideTyping && f.idle > 0.3) typing = true;
         double k = set.size / 100; f.size = k; f.allowSleep = set.naps; f.toy = set.toy; P2 old = f.pos; f.step(dt, m);
         if (f.cue && set.sounds && !away) audio.play(*f.cue, style.animal, set.volume);
         if (f.idle < 0.05 || (f.calm > 30 && f.anim.act == Act::play)) typing = false;      // long over: come back and play
 
-        bool swap = set.hidePointer && !away && pointer.arrow(); pointer.hide(swap);
-        if (swap && set.showDot && !typing) { Surface copy = dot; spot->present(copy, at.x - dot.w / 2, at.y - dot.h / 2, 1); } else spot->hide();
+        bool swap = set.hidePointer && !away && desk.arrow(); desk.hideArrow(swap); double q = desk.ratio(at.x, at.y);
+        if (swap && set.showDot && !typing) { if (q != dotRatio) drawDot(dot, S, dotRatio = q); Surface copy = dot; int half = int(std::lround(dot.w / q)) / 2; spot->present(copy, at.x - half, at.y - half, 1, q); } else spot->hide();
 
         fade += ((typing || away ? 0 : 1) - fade) * (1 - std::exp(-10 * dt));
         if (fade > 0.01) {
             double z = S * k * f.shrink, x0 = f.pos.x * S - ORIGIN_X * z, y0 = -f.pos.y * S + ORIGIN_Y * z; int left = int(std::floor(x0)), bottom = int(std::ceil(y0));
-            pic.resize(int(std::ceil(CANVAS_W * z)) + 1, int(std::ceil(CANVAS_H * z)) + 1);
-            drawLive(gpu, pic, f.anim, style, z, (left - x0) / z, (y0 - bottom) / z);
-            cat->present(pic, left, bottom - pic.h, composited ? fade * set.opacity : fade);
+            int w = int(std::ceil(CANVAS_W * z)) + 1, h = int(std::ceil(CANVAS_H * z)) + 1; pic.resize(int(std::lround(w * q)), int(std::lround(h * q)));
+            drawLive(gpu, pic, f.anim, style, z * q, (left - x0) / z, (y0 - bottom) / z);
+            cat->present(pic, left, bottom - h, composited ? fade * set.opacity : fade, q);
         } else cat->hide();
-        yarn.step(dt, at, desk); XFlush(desk.d);
+        yarn.step(dt, at, desk); desk.flush();
 
         // Napping costs next to nothing: drop the frame rate when little is happening.
         bool quiet = f.idle > 1.5 && cat::hypot(f.pos.x - old.x, f.pos.y - old.y) < 0.05 && !yarn.moving() && f.anim.act != Act::play;
@@ -164,7 +152,7 @@ static int overlay(const std::string &data) {
         pause = std::max(pause, 2 * (now() - before));          // without a graphics card, never take more than half a processor
         double left = before + pause - now(); if (left > 0) usleep(left * 1e6);
     }
-    pointer.hide(false); XSync(desk.d, False); _exit(0);       // graphics drivers can hang when they are taken down with threads still running
+    desk.close(); _exit(0);       // graphics drivers can hang when they are taken down with threads still running
 }
 
 // ---- pictures for the settings window. Each request is a line; each answer is width and height as two 32-bit numbers, then the pixels.
@@ -226,6 +214,6 @@ int main(int argc, char **argv) {
         signal(SIGPIPE, SIG_IGN);
         if (has("--studio")) return studio();
         int d = has("--data"); struct sigaction child{}; child.sa_handler = SIG_DFL; child.sa_flags = SA_NOCLDWAIT; sigaction(SIGCHLD, &child, nullptr);     // finished sounds leave nothing behind
-        return overlay(d && d + 1 < argc ? argv[d + 1] : DATA_DIR);
+        return overlay(d && d + 1 < argc ? argv[d + 1] : DATA_DIR, has("--wayland"));
     } catch (const std::exception &e) { std::fprintf(stderr, "cat-engine: %s\n", e.what()); return 2; }
 }

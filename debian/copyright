@@ -8,3 +8,15 @@ Copyright: 2026 brocketdesign and contributors
 License: none-stated
  The original project was published without a license. This is a fork of it.
  See https://github.com/brocketdesign/cat-cursor/issues/9
+
+Files: src/protocols/layer-shell.xml
+Copyright: 2017 Drew DeVault
+License: permissive-in-file
+ The licence text is at the top of the file.
+
+Files: src/protocols/viewporter.xml src/protocols/cursor-shape.xml
+Copyright: 2013-2016 Collabora, Ltd.
+           2018 The Chromium Authors
+           2023 Simon Ser
+License: MIT-in-file
+ The licence text is at the top of each file.

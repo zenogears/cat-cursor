@@ -1,0 +1,194 @@
+#!/usr/bin/python3
+"""KDE Plasma on Wayland: stands between the settings app and cat-engine.
+
+    plasma <engine> [arguments]     starts the engine and passes on everything the two say to each other
+    plasma --restore                gives the arrow back, in case an earlier run was killed (runs at login)
+
+Wayland doesn't tell a program where the mouse is, so a small script inside KWin reports it. KWin offers scripts no way to hide the
+arrow either. Instead it is given a cursor theme in which only the plain arrow is empty; all else comes from the user's own theme.
+KWin reads the theme's name when told that it changed, so the name is only in the settings for that moment: whatever happens
+later, the next login has the user's theme. GTK 3 programs take theirs from GSettings, where it has to stay; hence --restore."""
+import fcntl, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile
+
+from gi.repository import Gio, GLib
+try:
+    import gi; gi.require_version("GLibUnix", "2.0"); from gi.repository import GLibUnix; add_fd, add_signal = GLibUnix.fd_add_full, GLibUnix.signal_add
+except (ValueError, ImportError, AttributeError): add_fd, add_signal = GLib.unix_fd_add_full, GLib.unix_signal_add
+
+CONFIG = pathlib.Path(os.environ.get("CATCURSOR_DIR") or pathlib.Path(GLib.get_user_config_dir()) / "cat-cursor")
+STATE = CONFIG / "plasma-arrow.json"                # what to put back; exists only while the arrow is hidden
+RUNTIME = pathlib.Path(GLib.get_user_runtime_dir())
+ICONS = pathlib.Path(GLib.get_user_data_dir()) / "icons"
+BLANK = "cat-cursor-blank-"
+ME = "io.github.zenogears.CatCursor.Plasma"
+
+SHARED = """
+function tell(line) { callDBus("@BUS@", "/", "@ME@", "Tell", line); }
+"""
+MOUSE = SHARED + """
+// At most one message every few milliseconds, however fast the mouse is.
+var wait = new QTimer(), more = false; wait.interval = 6; wait.singleShot = true;
+function send() { more = false; wait.start(); var p = workspace.cursorPos; tell("mouse " + p.x + " " + p.y); }
+workspace.cursorPosChanged.connect(function () { if (wait.active) more = true; else send(); });
+wait.timeout.connect(function () { if (more) send(); });
+send();
+"""
+DESK = SHARED + """
+var now = null, menus = 0;
+function full() { tell("fullscreen " + (now && now.fullScreen ? 1 : 0)); }
+function active(w) { try { if (now) now.fullScreenChanged.disconnect(full); } catch (e) {} now = w; if (now) now.fullScreenChanged.connect(full); full(); }
+function screens() {
+    var l = workspace.screens, s = "screens " + l.length;
+    for (var i = 0; i < l.length; i++) { var g = l[i].geometry; s += " " + [l[i].name.replace(/\\s/g, "_"), Math.round(g.x), Math.round(g.y), Math.round(g.width), Math.round(g.height), l[i].devicePixelRatio].join(" "); }
+    tell(s);
+}
+function watch(o) { o.geometryChanged.connect(screens); o.scaleChanged.connect(screens); }
+var seen = []; function look() { workspace.screens.forEach(function (o) { if (seen.indexOf(o.name) < 0) { seen.push(o.name); watch(o); } }); seen = workspace.screens.map(function (o) { return o.name; }); screens(); }
+function isMenu(w) { return w.popupMenu || w.dropdownMenu; }
+workspace.windowAdded.connect(function (w) { if (isMenu(w)) { menus++; tell("menu 1"); w.closed.connect(function () { if (--menus <= 0) { menus = 0; tell("menu 0"); } }); } });
+workspace.windowActivated.connect(active); workspace.screensChanged.connect(look);
+registerShortcut("Cat Cursor", "Cat Cursor", "Ctrl+Alt+Shift+C", function () { tell("toggle"); });
+look(); active(workspace.activeWindow);
+"""
+
+# ---- the arrow
+
+def config(*a): return subprocess.run(a, capture_output=True, text=True, timeout=5).stdout.strip()
+KEY = ["--file", "kcminputrc", "--group", "Mouse", "--key", "cursorTheme"]
+def kde_theme(): return config("kreadconfig6", *KEY, "--default", "breeze_cursors")
+def own_line():
+    """The theme's name in the user's own file, or None when it comes from the system's defaults."""
+    try: text = (pathlib.Path(GLib.get_user_config_dir()) / "kcminputrc").read_text(errors="replace")
+    except OSError: return None
+    m = re.search(r"^\[Mouse\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S); m = m and re.search(r"^cursorTheme=(.*)$", m[1], re.M); return m[1].strip() if m else None
+def set_kde(name): config("kwriteconfig6", *KEY, *([name] if name is not None else ["--delete", ""]))
+def gtk():
+    s = Gio.SettingsSchemaSource.get_default(); return Gio.Settings.new("org.gnome.desktop.interface") if s and s.lookup("org.gnome.desktop.interface", True) else None
+
+def blank(base):
+    """Makes a theme that is `base` with an empty arrow, and returns its name."""
+    name = BLANK + re.sub(r"[^A-Za-z0-9_.-]", "_", base); d = ICONS / name; (d / "cursors").mkdir(parents=True, exist_ok=True); sizes = (24, 32, 48, 64); toc = pics = b""
+    for s in sizes: toc += struct.pack("<3I", 0xFFFD0002, s, 16 + 12 * len(sizes) + len(pics)); pics += struct.pack("<9I", 36, 0xFFFD0002, s, 1, s, s, 0, 0, 0) + bytes(s * s * 4)
+    for n in ("default", "left_ptr", "arrow", "top_left_arrow"): (d / "cursors" / n).write_bytes(b"Xcur" + struct.pack("<3I", 16, 0x10000, len(sizes)) + toc + pics)
+    (d / "index.theme").write_text(f"[Icon Theme]\nName={name}\nInherits={base}\nHidden=true\n"); return name
+
+class Arrow:
+    def __init__(self, bus): self.bus = bus; self.hidden = False; self.gtk = gtk()
+    def reread(self):
+        """KWin reads the theme's name now. The question after it is only answered once that is done."""
+        self.bus.emit_signal(None, "/KGlobalSettings", "org.kde.KGlobalSettings", "notifyChange", GLib.Variant("(ii)", (5, 0)))
+        self.bus.call_sync("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "isScriptLoaded", GLib.Variant("(s)", ("cat-cursor-desk",)), None, 0, 3000, None)
+    def hide(self):
+        if self.hidden: return
+        own, base = own_line(), kde_theme(); mine = self.gtk and self.gtk.get_user_value("cursor-theme")
+        CONFIG.mkdir(parents=True, exist_ok=True); STATE.write_text(json.dumps({"kde": own, "gtk": mine.get_string() if mine else None})); self.hidden = True
+        if self.gtk: self.gtk.set_string("cursor-theme", blank(self.gtk.get_string("cursor-theme"))); Gio.Settings.sync()
+        try: set_kde(blank(base)); self.reread()
+        finally: set_kde(own)
+    def show(self, tell=True):
+        """Also works from what an earlier run left behind."""
+        try: old = json.loads(STATE.read_text())
+        except (OSError, ValueError): old = {}
+        left = own_line()
+        if left and left.startswith(BLANK): set_kde(old.get("kde"))
+        if self.gtk and self.gtk.get_string("cursor-theme").startswith(BLANK):
+            v = old.get("gtk"); self.gtk.set_string("cursor-theme", v) if v and not v.startswith(BLANK) else self.gtk.reset("cursor-theme"); Gio.Settings.sync()
+        if tell and (self.hidden or old):
+            try: self.reread()
+            except GLib.Error as e: print("plasma:", e.message, file=sys.stderr)
+        self.hidden = False; STATE.unlink(missing_ok=True)
+        for d in ICONS.glob(BLANK + "*"): shutil.rmtree(d, ignore_errors=True)
+    def theme_changed(self):
+        """The user picked another theme while the arrow was hidden: KWin shows that one now, so start again from it."""
+        if self.hidden: self.hidden = False; self.show(False); self.hide()
+
+# ---- between the app and the engine
+
+class Bridge:
+    def __init__(self, command):
+        self.loop = GLib.MainLoop(); self.bus = Gio.bus_get_sync(Gio.BusType.SESSION); self.arrow = Arrow(self.bus); self.arrow.show(); self.wanted = self.locked = self.on = False; self.pieces = {0: b"", 1: b""}; self.themes = 0
+        self.kwin = self.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", ("s", "org.kde.KWin")).unpack()[0]
+        node = Gio.DBusNodeInfo.new_for_xml(f'<node><interface name="{ME}"><method name="Tell"><arg type="s" direction="in"/></method></interface></node>')
+        self.bus.register_object("/", node.interfaces[0], self.heard, None, None)
+        self.engine = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE); self.dir = tempfile.TemporaryDirectory(prefix="cat-cursor-", dir=RUNTIME)
+        add_fd(0, 0, GLib.IO_IN | GLib.IO_HUP, self.from_app); add_fd(0, self.engine.stdout.fileno(), GLib.IO_IN | GLib.IO_HUP, self.from_engine)
+        for s in (1, 2, 15): add_signal(0, s, self.leave)
+        sub = lambda sender, iface, name, path, f: self.bus.signal_subscribe(sender, iface, name, path, None, 0, f)
+        sub(None, "org.kde.KGlobalSettings", "notifyChange", "/KGlobalSettings", self.changed)
+        sub("org.freedesktop.ScreenSaver", "org.freedesktop.ScreenSaver", "ActiveChanged", "/ScreenSaver", lambda *a: self.lock(a[5].unpack()[0]))
+        self.script("mouse", None); self.script("desk", DESK)
+    def ask(self, who, path, iface, method, arg=None): return self.bus.call_sync(who, path, iface, method, GLib.Variant(f"({arg[0]})", arg[1:]) if arg else None, None, 0, 3000, None)
+    def script(self, name, text):
+        """Loads one of the scripts into KWin, or takes it out."""
+        k = ("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting"); self.ask(*k, "unloadScript", ("s", "cat-cursor-" + name))
+        if text is None: return
+        f = pathlib.Path(self.dir.name) / (name + ".js"); f.write_text(text.replace("@BUS@", self.bus.get_unique_name()).replace("@ME@", ME))
+        if self.ask(*k, "loadScript", ("ss", str(f), "cat-cursor-" + name)).unpack()[0] < 0: raise RuntimeError("KWin did not take the script")
+        self.ask(*k, "start")
+    def heard(self, bus, sender, path, iface, method, args, call):
+        call.return_value(None)
+        if sender != self.kwin: return
+        line = args.unpack()[0]
+        if line == "toggle": self.out(b"toggle\n")
+        else: self.tell(line.replace("\n", " ") + "\n")
+    def tell(self, text):
+        try: self.engine.stdin.write(text.encode() if isinstance(text, str) else text); self.engine.stdin.flush()
+        except (OSError, ValueError): pass          # it stopped: from_engine() notices
+    @staticmethod
+    def out(b):
+        try: os.write(1, b)
+        except OSError: pass
+    def lines(self, fd, at):
+        b = os.read(fd, 65536); *l, self.pieces[at] = (self.pieces[at] + b).split(b"\n"); return b, l
+    def from_app(self, fd, what):
+        b, l = self.lines(fd, 0)
+        if not b: self.loop.quit(); return False
+        self.tell(b)
+        for x in l:
+            if x.startswith(b"set enabled "): self.follow(x.endswith(b" 1"))
+        return True
+    def follow(self, on):
+        """While the cat is off, KWin has nothing to report."""
+        if on != self.on: self.on = on; self.script("mouse", MOUSE if on else None); on or self.tell("mouse off\n")
+    def from_engine(self, fd, what):
+        b, l = self.lines(fd, 1)
+        if not b: self.loop.quit(); return False
+        for x in l:
+            if x.startswith(b"arrow "): self.wanted = x == b"arrow 1"; self.point()
+            else: self.out(x + b"\n")
+        return True
+    def point(self): self.arrow.hide() if self.wanted and not self.locked else self.arrow.show()
+    def lock(self, on): self.locked = on; self.point()          # the lock screen has no cat, so it needs the arrow
+    def changed(self, bus, sender, path, iface, name, args):
+        if sender == bus.get_unique_name() or args.unpack()[0] != 5: return
+        if self.themes: GLib.source_remove(self.themes)
+        def later(): self.themes = 0; self.arrow.theme_changed(); return False
+        self.themes = GLib.timeout_add(400, later)              # GTK's copy of the name follows a moment later
+    def leave(self): self.loop.quit(); return False
+    def run(self):
+        try: self.loop.run()
+        finally:
+            for f in (self.arrow.show, lambda: self.script("mouse", None), lambda: self.script("desk", None)):
+                try: f()
+                except (GLib.Error, OSError, subprocess.SubprocessError) as e: print("plasma:", e, file=sys.stderr)
+            self.dir.cleanup()
+            try: self.engine.stdin.close()
+            except OSError: pass
+            try: code = self.engine.wait(1)
+            except subprocess.TimeoutExpired: self.engine.kill(); code = 0
+        return 1 if code else 0
+
+def main():
+    lock = open(RUNTIME / "cat-cursor-plasma.lock", "w")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if "--restore" in sys.argv: return 0        # the arrow is hidden on purpose
+        fcntl.flock(lock, fcntl.LOCK_EX)            # the run before this one is still tidying up
+    if "--restore" in sys.argv:
+        if STATE.exists(): Arrow(Gio.bus_get_sync(Gio.BusType.SESSION)).show()
+        return 0
+    return Bridge(sys.argv[1:]).run()
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except (GLib.Error, RuntimeError, OSError) as e: print("plasma:", getattr(e, "message", None) or e, file=sys.stderr); sys.exit(2)

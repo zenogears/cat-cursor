@@ -2,6 +2,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <GL/glcorearb.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <stdexcept>
 #include <string>
 
@@ -24,16 +25,37 @@ struct Renderer::Impl {
         if (!ok) { char log[2048] = ""; glGetShaderInfoLog(s, sizeof log, nullptr, log); throw std::runtime_error(std::string("Shader: ") + log); }
         return s;
     }
-    Impl() {
-        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_API)) throw std::runtime_error("OpenGL could not be started");
+    /// Returns what went wrong, or nothing.
+    std::string start() {
+        if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_API)) return "OpenGL could not be started";
         const EGLint want[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE}, size[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
         const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3, EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
         EGLConfig config; EGLint n = 0;
-        if (!eglChooseConfig(display, want, &config, 1, &n) || n < 1) throw std::runtime_error("No usable OpenGL configuration");
+        if (!eglChooseConfig(display, want, &config, 1, &n) || n < 1) return "No usable OpenGL configuration";
         surface = eglCreatePbufferSurface(display, config, size);
         context = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
-        if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) throw std::runtime_error("OpenGL 3.3 is needed");
+        return context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context) ? "OpenGL 3.3 is needed" : "";
+    }
+    void stop() {
+        if (display == EGL_NO_DISPLAY) return;
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+        if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+        eglTerminate(display); display = EGL_NO_DISPLAY; context = EGL_NO_CONTEXT; surface = EGL_NO_SURFACE;
+    }
+    Impl() {
+        // The usual way first. On Wayland a driver may only draw off screen when it is asked for a display without windows.
+        std::string why; auto get = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
+        for (EGLenum way : {EGLenum(0), EGLenum(EGL_PLATFORM_SURFACELESS_MESA), EGLenum(EGL_PLATFORM_DEVICE_EXT)}) {
+            void *device = EGL_DEFAULT_DISPLAY;
+            if (way == EGL_PLATFORM_DEVICE_EXT) { auto devices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT")); EGLDeviceEXT d; EGLint n = 0; if (!devices || !devices(1, &d, &n) || n < 1) continue; device = d; }
+            if (way && !get) continue;
+            display = way ? get(way, device, nullptr) : eglGetDisplay(EGL_DEFAULT_DISPLAY); std::string bad = start();
+            if (bad.empty()) { why.clear(); break; }
+            if (why.empty()) why = bad;
+            stop();
+        }
+        if (context == EGL_NO_CONTEXT) throw std::runtime_error(why.empty() ? "OpenGL could not be started" : why);
 
         program = glCreateProgram();
         GLuint v = shader(GL_VERTEX_SHADER, VERTEX), f = shader(GL_FRAGMENT_SHADER, FRAGMENT);
@@ -47,13 +69,7 @@ struct Renderer::Impl {
         glBindVertexArray(vao); glUseProgram(program); glBindFramebuffer(GL_FRAMEBUFFER, fbo); glDisable(GL_BLEND); glDisable(GL_DITHER);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
     }
-    ~Impl() {
-        if (display == EGL_NO_DISPLAY) return;
-        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
-        if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
-        eglTerminate(display);
-    }
+    ~Impl() { stop(); }
     void size(int nw, int nh) {
         if (nw == w && nh == h) return;
         w = nw; h = nh;

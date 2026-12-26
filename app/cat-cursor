@@ -14,6 +14,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 SOURCE = (HERE.parent / "src/main.cpp").exists()           # started from a checkout, not from the package
 DATA = HERE.parent if SOURCE else HERE.parent / "share/cat-cursor"
 ENGINE = HERE.parent / ("build/cat-engine" if SOURCE else "lib/cat-cursor/cat-engine")
+HELPER = HERE / "plasma" if SOURCE else HERE.parent / "lib/cat-cursor/plasma"
+WAYLAND = os.environ.get("XDG_SESSION_TYPE") == "wayland" or (not os.environ.get("DISPLAY") and bool(os.environ.get("WAYLAND_DISPLAY")))
+PLASMA = WAYLAND and "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") and os.environ.get("KDE_SESSION_VERSION", "6") == "6"
 CONFIG = pathlib.Path(os.environ.get("CATCURSOR_DIR") or pathlib.Path(GLib.get_user_config_dir()) / "cat-cursor")
 CACHE = CONFIG / "cache" if os.environ.get("CATCURSOR_DIR") else pathlib.Path(GLib.get_user_cache_dir()) / "cat-cursor"
 AUTOSTART = pathlib.Path(GLib.get_user_config_dir()) / "autostart/cat-cursor.desktop"
@@ -167,7 +170,7 @@ class Engine:
     """The cat on the screen."""
     def __init__(self, model, heard): self.model, self.heard = model, heard; self.p = None; self.fails = []; self.start()
     def start(self):
-        self.log = tempfile.TemporaryFile(); self.p = subprocess.Popen([ENGINE, "--data", DATA], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        self.log = tempfile.TemporaryFile(); self.p = subprocess.Popen([HELPER, ENGINE, "--wayland", "--data", DATA] if PLASMA else [ENGINE, "--data", DATA], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         GLib.io_add_watch(self.p.stdout, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.hear); self.send_all()
     def hear(self, f, what):
         l = f.readline().decode().strip() if what & GLib.IO_IN else ""
@@ -187,7 +190,7 @@ class Engine:
         p, self.p = self.p, None
         if p:
             p.stdin.close()
-            try: p.wait(3)
+            try: p.wait(6)
             except subprocess.TimeoutExpired: p.kill()
 
 # ---- what is saved
@@ -342,7 +345,9 @@ class Window(Gtk.ApplicationWindow):
         lasts = dict(leftPaw=.42, rightPaw=.42, bothPaws=.5, fall=2.6, purr=2, stretch=1.3, wake=.9, meow=1.1).get(move)
         if lasts: self.back_to_idle = GLib.timeout_add(int(lasts * 1000), self.idle)
     def idle(self): self.back_to_idle = 0; self.play("idle"); return False
-    def turn(self, w, e): self.studio.ask(f"turn {(e.x - self.grab) * 0.014:.4f}\n", False); self.grab = e.x
+    def turn(self, w, e):
+        if not e.state & Gdk.ModifierType.BUTTON1_MASK: return          # Wayland also reports the mouse passing by
+        self.studio.ask(f"turn {(e.x - self.grab) * 0.014:.4f}\n", False); self.grab = e.x
     def live(self, w, clock):
         now = clock.get_frame_time(); dt = (now - self.tick) / 1e6 if self.tick else 1 / 60
         if dt < max(0.012, 2 * self.cost): return True        # without a graphics card, leave time for everything else
@@ -438,12 +443,13 @@ class Window(Gtk.ApplicationWindow):
         level("cursor.size", "size", 36, 150); level("cursor.opacity", "opacity", .3, 1); line()
         def toy(v): self.setting("toy", v); v != "none" and self.play("play"); self.fill()
         self.tiles(L("toy.title"), [(t, L("toy." + t)) for t in TOYS], lambda s: c["toy"], toy, lambda s, v: self.studio.ask(f"toy {v} 46\n"), 3); self.put(label(L("toy.note"), "note", wrap=True)); line()
-        dot = None; check("cursor.hideArrow", "hidePointer", lambda v: dot.set_sensitive(v)); dot = check("cursor.dot", "showDot"); dot.set_sensitive(c["hidePointer"]); check("cursor.typing", "hideTyping"); check("cursor.naps", "naps"); check("cursor.fullscreen", "hideFullscreen"); line()
+        dot = None; check("cursor.hideArrow", "hidePointer", lambda v: dot.set_sensitive(v)); dot = check("cursor.dot", "showDot"); dot.set_sensitive(c["hidePointer"]); PLASMA or check("cursor.typing", "hideTyping"); check("cursor.naps", "naps"); check("cursor.fullscreen", "hideFullscreen"); line()
         vol = None; check("cursor.sounds", "sounds", lambda v: (vol.set_sensitive(v), self.app.sound("meow"))); vol = level("cursor.volume", "soundVolume", .05, 1, lambda: self.app.sound("meow")); vol.set_sensitive(c["sounds"]); line()
         def login(v):
             try: self.model.at_login = v
             except OSError as e: self.tell(str(e))
-        self.check(L("cursor.login"), lambda: self.model.at_login, login); line(); self.put(label(L("cursor.reactsTitle"), "h")); self.put(label("\n".join(L("reacts." + k) for k in ("click", "drag", "scroll", "volume", "gentle", "hard", "opening", "alone")), "note", wrap=True))
+        self.check(L("cursor.login"), lambda: self.model.at_login, login); line(); self.put(label(L("cursor.reactsTitle"), "h")); self.put(label("\n".join(L("reacts." + k) for k in ("click", "drag", "scroll", "volume", "gentle", "hard", "opening", "alone") if not (PLASMA and k in ("click", "drag", "scroll", "opening"))), "note", wrap=True))
+        if PLASMA: self.put(label(L("cursor.wayland"), "note", wrap=True))
         if self.app.hotkey: self.put(label(L("cursor.shortcut", keys="Ctrl + Alt + Shift + C"), "note", wrap=True))
     def own_picture(self):
         f = self.file(L("picture.pick"), kinds=("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"))
@@ -512,7 +518,7 @@ def main():
     if "--icons" in sys.argv:           # for packaging: draws the app's own icon in its usual sizes
         Lang.load(); s = Studio(); out = pathlib.Path(sys.argv[sys.argv.index("--icons") + 1]); [s.icon(BUILTINS[0], n).write_to_png(str(out / f"{n}.png")) for n in (48, 64, 128, 256)]; s.close(); return 0
     GLib.set_prgname("cat-cursor"); GLib.set_application_name("Cat Cursor")
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):       # Wayland lets no program see the mouse or hide its arrow
+    if WAYLAND and not PLASMA or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):        # elsewhere Wayland lets no program see the mouse or hide its arrow
         Lang.load(); Lang.use(""); d = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text="Cat Cursor", secondary_text=L("error.wayland")); d.run(); return 1
     return App().run(sys.argv)
 

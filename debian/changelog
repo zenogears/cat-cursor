@@ -1,3 +1,12 @@
+cat-cursor (1.4+linux2) unstable; urgency=medium
+
+  * Works in KDE Plasma 6 on Wayland. The cat can't see clicks, scrolling or
+    typing there.
+  * The arrow stays until the first picture of the cat is ready.
+  * X11: also hides the plain arrow that belongs to no cursor theme.
+
+ -- zenogears <zenogears@users.noreply.github.com>  Sat, 26 Dec 2026 23:45:00 +0000
+
 cat-cursor (1.4+linux1) unstable; urgency=medium
 
   * First version for Linux, based on Cat Cursor 1.4 for Mac and Windows.

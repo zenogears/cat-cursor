@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cat Cursor: give the arrow back
+Comment=Only does something when the cat was killed while the arrow was hidden
+Exec=@PREFIX@/lib/cat-cursor/plasma --restore
+TryExec=@PREFIX@/lib/cat-cursor/plasma
+OnlyShowIn=KDE;
+NoDisplay=true
